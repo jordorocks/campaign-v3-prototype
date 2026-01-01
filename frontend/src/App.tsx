@@ -1,45 +1,53 @@
+import { FC } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { Layout } from 'antd';
-import Sidebar from './components/common/Sidebar';
-import InsightDrawerDemo from './components/InsightDrawer/InsightDrawerDemo';
-import TemplatePreviewDemo from './components/TemplatePreview/TemplatePreviewDemo';
-import SchedulePageDemo from './components/SchedulePage/SchedulePageDemo';
-import { LinksSettingsDemo } from './components/VenueSettings';
+import { ConfigProvider } from 'antd';
+import { GlobalStyles } from '@/styles/global';
+import { antdTheme } from '@/styles/theme';
+import { Layout } from '@/components/common/Layout';
+import { CreateCampaignPage } from '@/components/SchedulePage/CreateCampaignPage';
 
-const { Content, Sider } = Layout;
+// Dashboard placeholder
+const Dashboard: FC = () => (
+  <div style={{ padding: 24 }}>
+    <h1>Dashboard</h1>
+    <p>Welcome to nollie Campaign V3 Prototype</p>
+  </div>
+);
 
-function App() {
+// Campaigns list placeholder
+const CampaignsList: FC = () => (
+  <div style={{ padding: 24 }}>
+    <h1>Campaigns</h1>
+    <p>Your campaigns will appear here.</p>
+  </div>
+);
+
+// Settings placeholder
+const Settings: FC = () => (
+  <div style={{ padding: 24 }}>
+    <h1>Settings</h1>
+    <p>Settings page coming soon.</p>
+  </div>
+);
+
+const App: FC = () => {
   return (
-    <BrowserRouter>
-      <Layout style={{ minHeight: '100vh' }}>
-        <Sider
-          width={64}
-          style={{
-            background: '#0a0a0a',
-            borderRight: '1px solid #242424',
-          }}
-        >
-          <Sidebar />
-        </Sider>
+    <ConfigProvider theme={antdTheme}>
+      <GlobalStyles />
+      <BrowserRouter>
         <Layout>
-          <Content
-            style={{
-              background: '#0a0a0a',
-              padding: 0,
-            }}
-          >
-            <Routes>
-              <Route path="/" element={<Navigate to="/demo/insight" replace />} />
-              <Route path="/demo/insight" element={<InsightDrawerDemo />} />
-              <Route path="/demo/template" element={<TemplatePreviewDemo />} />
-              <Route path="/demo/schedule" element={<SchedulePageDemo />} />
-              <Route path="/demo/settings/links" element={<LinksSettingsDemo />} />
-            </Routes>
-          </Content>
+          <Routes>
+            <Route path="/" element={<Dashboard />} />
+            <Route path="/campaigns" element={<CampaignsList />} />
+            <Route path="/campaigns/create" element={<CreateCampaignPage />} />
+            <Route path="/campaigns/create/:campaignId" element={<CreateCampaignPage />} />
+            <Route path="/settings" element={<Settings />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
         </Layout>
-      </Layout>
-    </BrowserRouter>
+      </BrowserRouter>
+    </ConfigProvider>
   );
-}
+};
 
 export default App;

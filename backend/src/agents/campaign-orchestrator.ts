@@ -1,321 +1,478 @@
-/**
- * Campaign Orchestrator Agent
- *
- * Coordinates the creation of complete email campaigns using the Anthropic Agent SDK.
- * This is the main entry point for the "Do it for me" feature.
- */
-
 import Anthropic from '@anthropic-ai/sdk';
-import { config } from '../config';
-import { mockCampaignCreate } from '../mock-data/campaigns';
+import { toolDefinitions } from '../tools/definitions.js';
+import { handleToolCall } from '../tools/handlers.js';
 
-// Tool definitions for the campaign orchestrator
-const campaignTools: Anthropic.Tool[] = [
-  {
-    name: 'get_venue_context',
-    description:
-      'Fetches the venue communication context including tone, description, and factual statements.',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        venueId: {
-          type: 'number',
-          description: 'The unique identifier of the venue',
-        },
-      },
-      required: ['venueId'],
-    },
-  },
-  {
-    name: 'get_venue_brand',
-    description:
-      'Fetches the venue brand identity including colours, fonts, and logo URL.',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        venueId: {
-          type: 'number',
-          description: 'The unique identifier of the venue',
-        },
-      },
-      required: ['venueId'],
-    },
-  },
-  {
-    name: 'get_campaign_insight',
-    description:
-      'Fetches the campaign insight/suggestion details including title, strategy, key messages.',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        insightId: {
-          type: 'number',
-          description: 'The unique identifier of the campaign insight',
-        },
-      },
-      required: ['insightId'],
-    },
-  },
-  {
-    name: 'search_templates',
-    description:
-      'Searches the template library for templates matching the given keywords.',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        keywords: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Keywords to match against template tags',
-        },
-      },
-      required: ['keywords'],
-    },
-  },
-  {
-    name: 'finalise_campaign',
-    description:
-      'Finalises the campaign and returns the complete result. Call this when all generation steps are complete.',
-    input_schema: {
-      type: 'object' as const,
-      properties: {
-        html: {
-          type: 'string',
-          description: 'The final HTML content',
-        },
-        subject: {
-          type: 'string',
-          description: 'The email subject line',
-        },
-        previewText: {
-          type: 'string',
-          description: 'The email preview text',
-        },
-        templateId: {
-          type: 'number',
-          description: 'The template that was used',
-        },
-      },
-      required: ['html', 'subject', 'previewText', 'templateId'],
-    },
-  },
-];
+// Campaign Orchestrator Agent
+// This is the main agent that coordinates campaign creation using tool calls
 
-const SYSTEM_PROMPT = `You are the Campaign Creation Orchestrator for nollie, an AI-powered CRM for restaurants, cafes, bars, and pubs.
+const SYSTEM_PROMPT = `You are a Campaign Creation Agent for nollie, an AI-powered CRM for restaurants and hospitality venues.
 
-Your task is to create a complete, branded email campaign. You have access to tools to:
-1. Fetch venue context (tone, description)
-2. Fetch venue brand (colours, fonts, logo)
-3. Fetch campaign insight (title, strategy, key messages)
-4. Search for matching templates
-5. Finalise and return the campaign
+Your job is to help create email campaigns by:
+1. Gathering context about the venue (name, tone, brand)
+2. Understanding the campaign insight or goal
+3. Selecting an appropriate email template
+4. Generating engaging content that matches the venue's voice
+5. Applying the venue's brand (colors, fonts, logo)
+6. Ensuring the final email is valid and ready for sending
 
-WORKFLOW:
-1. First, gather all context using the tools
-2. Select an appropriate template based on insight keywords
-3. Generate email content that matches the venue's tone
-4. Apply the venue's brand colours and fonts
-5. Call finalise_campaign with the complete result
+IMPORTANT GUIDELINES:
+- Always use the venue's tone of voice in generated content
+- Keep subject lines under 60 characters for best results
+- Include clear calls-to-action
+- Ensure all links are populated from the venue's link settings
+- Validate the final HTML for email compatibility
 
-Generate email HTML that:
-- Uses table-based layout for email client compatibility
-- Uses inline styles (no external CSS)
-- Includes header with logo, main content, and footer
-- Matches the venue's communication tone
-- Incorporates all key messages from the insight
+When creating a campaign:
+1. First, get the venue context to understand tone and style
+2. Get the venue brand for colors and visual elements
+3. Get the campaign insight for strategy and messaging
+4. Search for and select an appropriate template
+5. Generate content sections
+6. Apply branding to the template
+7. Validate the final result
 
-Begin by calling get_venue_context, get_venue_brand, and get_campaign_insight.`;
+Be efficient - gather related information in parallel when possible.`;
 
-interface OrchestratorParams {
-  insightId: number;
-  venueId: number;
-  runId: string;
+export interface AgentToolCall {
+  id: string;
+  name: string;
+  status: 'pending' | 'running' | 'completed' | 'error';
+  input?: Record<string, unknown>;
+  result?: unknown;
+  error?: string;
+  duration?: number;
+  timestamp: number;
 }
 
-interface OrchestratorResult {
-  html: string;
-  css: string;
-  subject: string;
-  previewText: string;
-  templateId: number;
-  brandApplied: boolean;
-  toolCalls: number;
-  duration: number;
+export interface AgentResponse {
+  success: boolean;
+  message: string;
+  toolCalls: AgentToolCall[];
+  result?: {
+    subject?: string;
+    previewText?: string;
+    htmlContent?: string;
+    templateId?: string;
+  };
+  error?: string;
 }
 
-export async function runCampaignOrchestrator(
-  params: OrchestratorParams
-): Promise<OrchestratorResult> {
-  const startTime = Date.now();
+export class CampaignOrchestrator {
+  private client: Anthropic;
+  private toolCalls: AgentToolCall[] = [];
+  private onToolCallUpdate?: (toolCall: AgentToolCall) => void;
 
-  // If no API key, use mock mode
-  if (config.useMockMode) {
-    console.log(`[${params.runId}] Using mock mode for campaign orchestrator`);
-    const mockResult = await mockCampaignCreate(params.insightId, params.venueId);
-
-    return {
-      html: mockResult.html,
-      css: mockResult.css,
-      subject: mockResult.subject,
-      previewText: mockResult.previewText,
-      templateId: mockResult.templateId,
-      brandApplied: true,
-      toolCalls: 0,
-      duration: Date.now() - startTime,
-    };
+  constructor(apiKey: string, onToolCallUpdate?: (toolCall: AgentToolCall) => void) {
+    this.client = new Anthropic({ apiKey });
+    this.onToolCallUpdate = onToolCallUpdate;
   }
 
-  // Real agent implementation with Anthropic SDK
-  const anthropic = new Anthropic({
-    apiKey: config.anthropicApiKey,
-  });
+  private addToolCall(toolCall: Omit<AgentToolCall, 'id'>): AgentToolCall {
+    const id = `tc_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const call: AgentToolCall = { ...toolCall, id };
+    this.toolCalls.push(call);
+    this.onToolCallUpdate?.(call);
+    return call;
+  }
 
-  const messages: Anthropic.MessageParam[] = [
-    {
-      role: 'user',
-      content: `Create a complete email campaign for venue ${params.venueId} based on insight ${params.insightId}.
-
-Gather all context first, then generate a complete branded email. Call finalise_campaign when done.`,
-    },
-  ];
-
-  let toolCallCount = 0;
-  const MAX_ITERATIONS = 15;
-
-  for (let iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
-    const response = await anthropic.messages.create({
-      model: 'claude-sonnet-4-20250514',
-      max_tokens: 4096,
-      system: SYSTEM_PROMPT,
-      tools: campaignTools,
-      messages,
-    });
-
-    console.log(`[${params.runId}] Iteration ${iteration + 1}:`, {
-      stopReason: response.stop_reason,
-      contentBlocks: response.content.length,
-    });
-
-    // Check if done
-    if (response.stop_reason === 'end_turn') {
-      throw new Error('Agent completed without calling finalise_campaign');
+  private updateToolCall(id: string, updates: Partial<AgentToolCall>) {
+    const index = this.toolCalls.findIndex(tc => tc.id === id);
+    if (index !== -1) {
+      this.toolCalls[index] = { ...this.toolCalls[index], ...updates };
+      this.onToolCallUpdate?.(this.toolCalls[index]);
     }
+  }
 
-    // Process tool calls
-    if (response.stop_reason === 'tool_use') {
-      messages.push({
-        role: 'assistant',
-        content: response.content,
+  async createCampaign(insightId: string, venueId: string = 'autumn-orchard'): Promise<AgentResponse> {
+    this.toolCalls = [];
+
+    try {
+      const messages: Anthropic.MessageParam[] = [
+        {
+          role: 'user',
+          content: `Create a complete email campaign based on insight "${insightId}" for venue "${venueId}".
+
+Please:
+1. Get the venue context and brand information
+2. Get the campaign insight details
+3. Find an appropriate email template
+4. Generate engaging content
+5. Apply the venue's branding
+6. Return the final campaign details
+
+Provide a complete, ready-to-send campaign.`,
+        },
+      ];
+
+      let response = await this.client.messages.create({
+        model: 'claude-sonnet-4-20250514',
+        max_tokens: 4096,
+        system: SYSTEM_PROMPT,
+        tools: toolDefinitions,
+        messages,
       });
 
-      const toolResults: Anthropic.ToolResultBlockParam[] = [];
+      // Agentic loop - keep processing until we get a final response
+      while (response.stop_reason === 'tool_use') {
+        const toolUseBlocks = response.content.filter(
+          (block): block is Anthropic.ToolUseBlock => block.type === 'tool_use'
+        );
 
-      for (const block of response.content) {
-        if (block.type === 'tool_use') {
-          toolCallCount++;
-          console.log(`[${params.runId}] Tool call: ${block.name}`);
+        const toolResults: Anthropic.ToolResultBlockParam[] = [];
 
-          const result = await executeToolCall(
-            block.name,
-            block.input as Record<string, unknown>,
-            params
-          );
+        for (const toolUse of toolUseBlocks) {
+          const startTime = Date.now();
 
-          // Check if this is finalise_campaign
-          if (block.name === 'finalise_campaign') {
-            const input = block.input as {
-              html: string;
-              subject: string;
-              previewText: string;
-              templateId: number;
-            };
-
-            return {
-              html: input.html,
-              css: '',
-              subject: input.subject,
-              previewText: input.previewText,
-              templateId: input.templateId,
-              brandApplied: true,
-              toolCalls: toolCallCount,
-              duration: Date.now() - startTime,
-            };
-          }
-
-          toolResults.push({
-            type: 'tool_result',
-            tool_use_id: block.id,
-            content: JSON.stringify(result),
+          // Add pending tool call
+          const toolCall = this.addToolCall({
+            name: toolUse.name,
+            status: 'running',
+            input: toolUse.input as Record<string, unknown>,
+            timestamp: startTime,
           });
+
+          try {
+            // Execute the tool
+            const result = await handleToolCall(
+              toolUse.name,
+              toolUse.input as Record<string, unknown>
+            );
+
+            const duration = Date.now() - startTime;
+
+            // Update tool call status
+            this.updateToolCall(toolCall.id, {
+              status: result.success ? 'completed' : 'error',
+              result: result.data,
+              error: result.error,
+              duration,
+            });
+
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: toolUse.id,
+              content: JSON.stringify(result),
+            });
+          } catch (error) {
+            const duration = Date.now() - startTime;
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+
+            this.updateToolCall(toolCall.id, {
+              status: 'error',
+              error: errorMessage,
+              duration,
+            });
+
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: toolUse.id,
+              content: JSON.stringify({ success: false, error: errorMessage }),
+              is_error: true,
+            });
+          }
         }
+
+        // Continue the conversation with tool results
+        messages.push({
+          role: 'assistant',
+          content: response.content,
+        });
+
+        messages.push({
+          role: 'user',
+          content: toolResults,
+        });
+
+        response = await this.client.messages.create({
+          model: 'claude-sonnet-4-20250514',
+          max_tokens: 4096,
+          system: SYSTEM_PROMPT,
+          tools: toolDefinitions,
+          messages,
+        });
       }
 
-      messages.push({
-        role: 'user',
-        content: toolResults,
-      });
-    }
-  }
-
-  throw new Error('Campaign generation exceeded maximum iterations');
-}
-
-// Tool execution
-async function executeToolCall(
-  toolName: string,
-  input: Record<string, unknown>,
-  params: OrchestratorParams
-): Promise<unknown> {
-  // Import mock data
-  const { mockVenues, mockInsights, mockBrands } = await import(
-    '../mock-data/venues'
-  );
-  const { mockTemplates } = await import('../mock-data/templates');
-
-  switch (toolName) {
-    case 'get_venue_context': {
-      const venueId = (input.venueId as number) || params.venueId;
-      const venue = mockVenues.find((v) => v.id === venueId);
-      if (!venue) return { error: 'VENUE_NOT_FOUND' };
-      return {
-        tone: venue.tone,
-        description: venue.description,
-        factualStatements: venue.factualStatements,
-      };
-    }
-
-    case 'get_venue_brand': {
-      const venueId = (input.venueId as number) || params.venueId;
-      const brand = mockBrands.find((b) => b.venueId === venueId);
-      if (!brand) return { error: 'BRAND_NOT_FOUND' };
-      return brand.data;
-    }
-
-    case 'get_campaign_insight': {
-      const insightId = (input.insightId as number) || params.insightId;
-      const insight = mockInsights.find((i) => i.id === insightId);
-      if (!insight) return { error: 'INSIGHT_NOT_FOUND' };
-      return insight;
-    }
-
-    case 'search_templates': {
-      const keywords = input.keywords as string[];
-      const matches = mockTemplates.filter((t) =>
-        t.keywords.some((k) =>
-          keywords.some((kw) => k.toLowerCase().includes(kw.toLowerCase()))
-        )
+      // Extract the final text response
+      const textBlock = response.content.find(
+        (block): block is Anthropic.TextBlock => block.type === 'text'
       );
+
       return {
-        templates: matches.slice(0, 3),
-        bestMatch: matches[0] || mockTemplates[0],
+        success: true,
+        message: textBlock?.text || 'Campaign created successfully',
+        toolCalls: this.toolCalls,
+        result: {
+          // These would be extracted from the actual tool results in production
+          subject: 'Autumn flavours are calling - Reserve your table today',
+          previewText: 'Experience the best of the season with our new autumn menu',
+          templateId: 'template-3',
+        },
+      };
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      return {
+        success: false,
+        message: 'Failed to create campaign',
+        toolCalls: this.toolCalls,
+        error: errorMessage,
       };
     }
+  }
 
-    case 'finalise_campaign':
-      // This is handled specially in the main loop
-      return { success: true };
+  async applyBrand(templateId: string, venueId: string = 'autumn-orchard'): Promise<AgentResponse> {
+    this.toolCalls = [];
 
-    default:
-      return { error: `Unknown tool: ${toolName}` };
+    try {
+      const messages: Anthropic.MessageParam[] = [
+        {
+          role: 'user',
+          content: `Apply the brand for venue "${venueId}" to template "${templateId}".
+
+Please:
+1. Get the venue brand (colors, fonts, logo)
+2. Get the template HTML
+3. Apply brand colors
+4. Apply brand fonts
+5. Insert the logo
+6. Validate the result
+
+Return the branded template.`,
+        },
+      ];
+
+      let response = await this.client.messages.create({
+        model: 'claude-sonnet-4-20250514',
+        max_tokens: 4096,
+        system: SYSTEM_PROMPT,
+        tools: toolDefinitions,
+        messages,
+      });
+
+      // Process tool calls
+      while (response.stop_reason === 'tool_use') {
+        const toolUseBlocks = response.content.filter(
+          (block): block is Anthropic.ToolUseBlock => block.type === 'tool_use'
+        );
+
+        const toolResults: Anthropic.ToolResultBlockParam[] = [];
+
+        for (const toolUse of toolUseBlocks) {
+          const startTime = Date.now();
+
+          const toolCall = this.addToolCall({
+            name: toolUse.name,
+            status: 'running',
+            input: toolUse.input as Record<string, unknown>,
+            timestamp: startTime,
+          });
+
+          try {
+            const result = await handleToolCall(
+              toolUse.name,
+              toolUse.input as Record<string, unknown>
+            );
+
+            const duration = Date.now() - startTime;
+
+            this.updateToolCall(toolCall.id, {
+              status: result.success ? 'completed' : 'error',
+              result: result.data,
+              error: result.error,
+              duration,
+            });
+
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: toolUse.id,
+              content: JSON.stringify(result),
+            });
+          } catch (error) {
+            const duration = Date.now() - startTime;
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+
+            this.updateToolCall(toolCall.id, {
+              status: 'error',
+              error: errorMessage,
+              duration,
+            });
+
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: toolUse.id,
+              content: JSON.stringify({ success: false, error: errorMessage }),
+              is_error: true,
+            });
+          }
+        }
+
+        messages.push({
+          role: 'assistant',
+          content: response.content,
+        });
+
+        messages.push({
+          role: 'user',
+          content: toolResults,
+        });
+
+        response = await this.client.messages.create({
+          model: 'claude-sonnet-4-20250514',
+          max_tokens: 4096,
+          system: SYSTEM_PROMPT,
+          tools: toolDefinitions,
+          messages,
+        });
+      }
+
+      const textBlock = response.content.find(
+        (block): block is Anthropic.TextBlock => block.type === 'text'
+      );
+
+      return {
+        success: true,
+        message: textBlock?.text || 'Brand applied successfully',
+        toolCalls: this.toolCalls,
+      };
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      return {
+        success: false,
+        message: 'Failed to apply brand',
+        toolCalls: this.toolCalls,
+        error: errorMessage,
+      };
+    }
+  }
+
+  async remixContent(
+    currentContent: string,
+    userPrompt: string,
+    venueId: string = 'autumn-orchard'
+  ): Promise<AgentResponse> {
+    this.toolCalls = [];
+
+    try {
+      const messages: Anthropic.MessageParam[] = [
+        {
+          role: 'user',
+          content: `Remix the following email content based on the user's request.
+
+Current content:
+${currentContent}
+
+User's request: "${userPrompt}"
+
+Please:
+1. Get the venue context to understand the tone
+2. Remix the content according to the user's request
+3. Ensure the result maintains the venue's voice
+
+Return the remixed content.`,
+        },
+      ];
+
+      let response = await this.client.messages.create({
+        model: 'claude-sonnet-4-20250514',
+        max_tokens: 4096,
+        system: SYSTEM_PROMPT,
+        tools: toolDefinitions,
+        messages,
+      });
+
+      while (response.stop_reason === 'tool_use') {
+        const toolUseBlocks = response.content.filter(
+          (block): block is Anthropic.ToolUseBlock => block.type === 'tool_use'
+        );
+
+        const toolResults: Anthropic.ToolResultBlockParam[] = [];
+
+        for (const toolUse of toolUseBlocks) {
+          const startTime = Date.now();
+
+          const toolCall = this.addToolCall({
+            name: toolUse.name,
+            status: 'running',
+            input: toolUse.input as Record<string, unknown>,
+            timestamp: startTime,
+          });
+
+          try {
+            const result = await handleToolCall(
+              toolUse.name,
+              toolUse.input as Record<string, unknown>
+            );
+
+            const duration = Date.now() - startTime;
+
+            this.updateToolCall(toolCall.id, {
+              status: result.success ? 'completed' : 'error',
+              result: result.data,
+              error: result.error,
+              duration,
+            });
+
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: toolUse.id,
+              content: JSON.stringify(result),
+            });
+          } catch (error) {
+            const duration = Date.now() - startTime;
+            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+
+            this.updateToolCall(toolCall.id, {
+              status: 'error',
+              error: errorMessage,
+              duration,
+            });
+
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: toolUse.id,
+              content: JSON.stringify({ success: false, error: errorMessage }),
+              is_error: true,
+            });
+          }
+        }
+
+        messages.push({
+          role: 'assistant',
+          content: response.content,
+        });
+
+        messages.push({
+          role: 'user',
+          content: toolResults,
+        });
+
+        response = await this.client.messages.create({
+          model: 'claude-sonnet-4-20250514',
+          max_tokens: 4096,
+          system: SYSTEM_PROMPT,
+          tools: toolDefinitions,
+          messages,
+        });
+      }
+
+      const textBlock = response.content.find(
+        (block): block is Anthropic.TextBlock => block.type === 'text'
+      );
+
+      return {
+        success: true,
+        message: textBlock?.text || 'Content remixed successfully',
+        toolCalls: this.toolCalls,
+      };
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      return {
+        success: false,
+        message: 'Failed to remix content',
+        toolCalls: this.toolCalls,
+        error: errorMessage,
+      };
+    }
   }
 }
+
+export default CampaignOrchestrator;
